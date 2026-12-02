@@ -28,6 +28,11 @@ OPT_DHCP_MESSAGE_TYPE = 53
 OPT_SERVER_IDENTIFIER = 54
 OPT_RENEWAL_TIME = 58
 OPT_CLIENT_IDENTIFIER = 61
+# Lab-private option (RFC 3942 site-local range 224-254). It carries a unique
+# per-attempt token so a retried DISCOVER (same xid + client id) can tell its
+# own OFFER apart from a late OFFER answering the earlier attempt. Real DHCP
+# agents do not emit this option; the lab relay/server treat it as opaque.
+OPT_ATTEMPT_TOKEN = 254
 OPT_END = 255
 
 # BOOTP flag: broadcast the reply to all clients.
@@ -66,6 +71,10 @@ class DHCPMessage:
     @property
     def client_identifier(self) -> bytes | None:
         return self.options.get(OPT_CLIENT_IDENTIFIER)
+
+    @property
+    def attempt_token(self) -> bytes | None:
+        return self.options.get(OPT_ATTEMPT_TOKEN)
 
     def option_ip(self, code: int) -> str | None:
         raw = self.options.get(code)
@@ -185,6 +194,7 @@ def encode_discover(
     requested_ip: str | None = None,
     broadcast: bool = True,
     giaddr: str = "0.0.0.0",
+    attempt_token: bytes | None = None,
 ) -> bytes:
     if len(chaddr) != 6:
         raise DHCPCodecError("lab only emits Ethernet (6-byte) chaddr")
@@ -211,6 +221,8 @@ def encode_discover(
     }
     if requested_ip is not None:
         options[OPT_REQUESTED_IP] = _ip_bytes(requested_ip)
+    if attempt_token is not None:
+        options[OPT_ATTEMPT_TOKEN] = attempt_token
     return _build(header, options)
 
 
@@ -229,6 +241,7 @@ def encode_offer(
     client_id: bytes,
     grant: LeaseGrant,
     giaddr: str = "0.0.0.0",
+    attempt_token: bytes | None = None,
 ) -> bytes:
     if len(chaddr) != 6:
         raise DHCPCodecError("lab only emits Ethernet (6-byte) chaddr")
@@ -262,4 +275,8 @@ def encode_offer(
         options[OPT_RENEWAL_TIME] = struct.pack("!I", grant.renewal_time)
     if client_id:
         options[OPT_CLIENT_IDENTIFIER] = client_id
+    if attempt_token is not None:
+        # Echo the per-attempt token verbatim so the relay/terminal can
+        # attribute this OFFER to the exact DISCOVER attempt it answers.
+        options[OPT_ATTEMPT_TOKEN] = attempt_token
     return _build(header, options)

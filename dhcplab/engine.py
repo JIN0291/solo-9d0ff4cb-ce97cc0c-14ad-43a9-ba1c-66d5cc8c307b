@@ -210,10 +210,18 @@ class Engine:
         self.txns: dict[str, dict[str, Any]] = {}
         self.pending: dict[tuple[str, tuple[int, bytes]], str] = {}
         self.by_key: dict[tuple[str, tuple[int, bytes]], str] = {}
+        # Attempt token (lab-private DHCP option 254) -> transaction id.
+        # Unlike ``pending``/``by_key`` this survives timeout/completion so a
+        # late OFFER for an older attempt can still be charged to that exact
+        # transaction instead of hijacking a retry with the same xid/cid.
+        self.attempt_index: dict[bytes, str] = {}
+        # How many attempts (including the current one) share each key.
+        self.attempt_counts: dict[tuple[str, tuple[int, bytes]], int] = {}
         self._timers: set[asyncio.TimerHandle] = set()
         self._seq = 0
         self._batch_no = 0
         self._txn_no = 0
+        self._attempt_no = 0
         self.epoch = 0
 
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -563,6 +571,13 @@ class Engine:
             txn_id = f"T{self._txn_no}"
             upstream = self.upstreams[net.upstream_id]
             key = (xid, cid_bytes)
+            self._attempt_no += 1
+            # Process-global, monotonic and never reset (not even on /reset),
+            # so tokens of timed-out attempts can never collide with retries.
+            attempt_token = self._attempt_no.to_bytes(8, "big")
+            attempt_no = self.attempt_counts.get((net.id, key), 0) + 1
+            self.attempt_counts[(net.id, key)] = attempt_no
+            self.attempt_index[attempt_token] = txn_id
             timeout_handle = self._schedule(
                 timeout_ms, self._on_timeout, txn_id, self.epoch
             )
@@ -578,6 +593,9 @@ class Engine:
                 "mac": mac_text,
                 "chaddr": chaddr,
                 "cid_bytes": cid_bytes,
+                "attempt_token": attempt_token,
+                "attempt_token_hex": attempt_token.hex(),
+                "attempt_no": attempt_no,
                 "state": "pending",
                 "upstream_id": upstream.id,
                 "upstream_label": upstream.label,
@@ -617,6 +635,7 @@ class Engine:
                 chaddr=chaddr,
                 client_id=cid_bytes,
                 requested_ip=requested_ip,
+                attempt_token=attempt_token,
             )
             net.client_transport.sendto(discover, (net.relay_host, net.relay_port))
 
@@ -633,6 +652,9 @@ class Engine:
             key = (txn["xid"], txn["cid_bytes"])
             if self.by_key.get((txn["network"], key)) == txn_id:
                 self.by_key.pop((txn["network"], key), None)
+            token = txn.get("attempt_token")
+            if token is not None and self.attempt_index.get(token) == txn_id:
+                self.attempt_index.pop(token, None)
             if len(self.txns) <= MAX_TXNS:
                 break
 
@@ -652,6 +674,27 @@ class Engine:
         txn = self.txns[txn_id]
         if txn["state"] != "pending":
             self._late_drop(net, txn, "事务已结束", sender="客户端")
+            return
+        token = msg.attempt_token
+        if token is None:
+            self._emit(
+                "relay_drop",
+                "warn",
+                f"{net.label} 中转收到缺少尝试令牌（option 254）的 DISCOVER，"
+                "无法归属到具体尝试，已丢弃",
+                network=net,
+                txn=txn,
+            )
+            return
+        if token != txn["attempt_token"]:
+            self._emit(
+                "relay_drop",
+                "warn",
+                f"{net.label} 中转收到的 DISCOVER 尝试令牌与在途事务 {txn['id']} 不符"
+                f"（收到 {token.hex()}，应为 {txn['attempt_token_hex']}），已丢弃",
+                network=net,
+                txn=txn,
+            )
             return
         if ipaddress.IPv4Address(msg.giaddr) != ipaddress.IPv4Address("0.0.0.0"):
             self._emit(
@@ -684,6 +727,7 @@ class Engine:
             requested_ip=msg.option_ip(dhcp.OPT_REQUESTED_IP),
             broadcast=bool(msg.flags & dhcp.BROADCAST_FLAG),
             giaddr=net.relay_ip,
+            attempt_token=token,
         )
         assert net.relay_transport is not None
         net.relay_transport.sendto(forwarded, (upstream.host, upstream.port))
@@ -715,12 +759,14 @@ class Engine:
         net = self.networks[net_id]
         server.stats["received"] += 1
         cid = msg.client_identifier or msg.chaddr
+        token = msg.attempt_token
         self._emit(
             "server_recv",
             "info",
             f"{server.label} 收到 {net.label} 的 DISCOVER（giaddr {msg.giaddr}），"
             f"xid 0x{msg.xid:08x}，将在 {server.delay_ms}ms 后应答",
             network=net,
+            txn=self.txns.get(self.attempt_index[token]) if token in self.attempt_index else None,
             upstream=server,
         )
         epoch = self.epoch
@@ -736,6 +782,7 @@ class Engine:
             net_id,
             epoch,
             server.delay_ms,
+            token,
         )
 
     def _on_server_send(
@@ -749,6 +796,7 @@ class Engine:
         net_id: str,
         epoch: int,
         delay_ms: int,
+        attempt_token: bytes | None,
     ) -> None:
         if epoch != self.epoch or server.transport is None:
             return
@@ -780,14 +828,20 @@ class Engine:
             client_id=cid,
             grant=grant,
             giaddr=giaddr,
+            attempt_token=attempt_token,
         )
         server.transport.sendto(offer, relay_addr)
         server.stats["offered"] += 1
         txn = None
-        key = (xid, cid)
-        pending_id = self.pending.get((net_id, key))
-        if pending_id:
-            txn = self.txns.get(pending_id)
+        if attempt_token is not None:
+            # Attribute by attempt token first: a retry and the timed-out first
+            # attempt share xid/cid, but never share a token.
+            txn = self.txns.get(self.attempt_index.get(attempt_token))
+        if txn is None:
+            key = (xid, cid)
+            pending_id = self.pending.get((net_id, key))
+            if pending_id:
+                txn = self.txns.get(pending_id)
         self._emit(
             "server_offer",
             "ok",
@@ -819,22 +873,61 @@ class Engine:
             return
         cid = msg.client_identifier or msg.chaddr
         key = (msg.xid, cid)
-        pending_id = self.pending.get((net.id, key))
         latest_id = self.by_key.get((net.id, key))
         latest = self.txns.get(latest_id) if latest_id else None
-
         sender = self.server_by_port.get(int(addr[1]))
-        if pending_id is None:
+
+        # Attribution is by per-attempt token (option 254), not by xid/cid:
+        # a retry reuses both, so an OFFER for the timed-out first attempt must
+        # never be credited to the retry's transaction.
+        token = msg.attempt_token
+        if token is None:
+            self._emit(
+                "relay_drop",
+                "warn",
+                f"{net.label} 中转收到缺少尝试令牌（option 254）的 OFFER，"
+                "无法确认它应答的是哪一次尝试，已丢弃",
+                network=net,
+                txn=latest,
+            )
+            net.stats["late_dropped"] += 1
+            return
+        txn_id = self.attempt_index.get(token)
+        if txn_id is None:
+            self._emit(
+                "relay_drop",
+                "warn",
+                f"{net.label} 中转收到未知尝试令牌 {token.hex()} 的 OFFER，"
+                "没有对应的演练事务，已丢弃",
+                network=net,
+                txn=latest,
+            )
+            net.stats["late_dropped"] += 1
+            return
+        txn = self.txns.get(txn_id)
+        if txn is None or txn["network"] != net.id:
+            self._emit(
+                "relay_drop",
+                "warn",
+                f"{net.label} 中转收到的 OFFER 令牌 {token.hex()} 不属于本网事务，已丢弃",
+                network=net,
+            )
+            net.stats["late_dropped"] += 1
+            return
+
+        if txn["state"] != "pending":
+            # Late OFFER for this exact attempt (e.g. answering a timed-out
+            # first request). Charge it to that attempt, even if a retry with
+            # the same xid/cid is now in flight or already offered.
             self._late_drop(
                 net,
-                latest,
-                "中转已没有进行中的事务",
+                txn,
+                f"应答到达时本次尝试（第 {txn['attempt_no']} 次）已"
+                + ("完成" if txn["state"] == "offered" else "超时"),
                 sender=sender.label if sender else f"{addr[0]}:{addr[1]}",
                 offer_ip=msg.yiaddr,
             )
             return
-
-        txn = self.txns[pending_id]
         if sender is None or sender.id != txn["upstream_id"]:
             self._emit(
                 "source_mismatch",
@@ -845,9 +938,6 @@ class Engine:
                 txn=txn,
             )
             return
-        if txn["state"] != "pending":
-            self._late_drop(net, txn, "事务已结束", sender=sender.label, offer_ip=msg.yiaddr)
-            return
         if txn["client_addr"] is None:
             self._emit("relay_drop", "warn", f"{net.label} 中转缺少客户端地址，无法回送", network=net, txn=txn)
             return
@@ -857,7 +947,8 @@ class Engine:
         self._emit(
             "relay_reply",
             "info",
-            f"{net.label} 中转收到 {sender.label} 的 OFFER（{msg.yiaddr}），回送终端 {txn['client_addr'][0]}:{txn['client_addr'][1]}",
+            f"{net.label} 中转收到 {sender.label} 的 OFFER（{msg.yiaddr}，"
+            f"令牌 {token.hex()} 归属 {txn['id']}），回送终端 {txn['client_addr'][0]}:{txn['client_addr'][1]}",
             network=net,
             txn=txn,
             upstream=sender,
@@ -869,15 +960,43 @@ class Engine:
             return
         cid = msg.client_identifier or msg.chaddr
         key = (msg.xid, cid)
-        pending_id = self.pending.get((net.id, key))
-        if pending_id is None:
-            latest_id = self.by_key.get((net.id, key))
-            latest = self.txns.get(latest_id) if latest_id else None
-            self._late_drop(net, latest, "终端收到时事务已结束", sender="中转", offer_ip=msg.yiaddr)
+        latest_id = self.by_key.get((net.id, key))
+        latest = self.txns.get(latest_id) if latest_id else None
+
+        # Same rule as the relay: identify the exact attempt by its token so
+        # a late OFFER for a previous attempt cannot complete a retry.
+        token = msg.attempt_token
+        if token is None:
+            self._emit(
+                "client_drop",
+                "warn",
+                f"{net.label} 终端收到缺少尝试令牌（option 254）的 OFFER，无法归属，已丢弃",
+                network=net,
+                txn=latest,
+            )
+            net.stats["late_dropped"] += 1
             return
-        txn = self.txns[pending_id]
+        txn_id = self.attempt_index.get(token)
+        txn = self.txns.get(txn_id) if txn_id else None
+        if txn is None or txn["network"] != net.id:
+            self._emit(
+                "client_drop",
+                "warn",
+                f"{net.label} 终端收到未知尝试令牌 {token.hex()} 的 OFFER，已丢弃",
+                network=net,
+                txn=latest,
+            )
+            net.stats["late_dropped"] += 1
+            return
         if txn["state"] != "pending":
-            self._late_drop(net, txn, "事务已结束", sender="中转", offer_ip=msg.yiaddr)
+            self._late_drop(
+                net,
+                txn,
+                f"应答到达时本次尝试（第 {txn['attempt_no']} 次）已"
+                + ("完成" if txn["state"] == "offered" else "超时"),
+                sender="中转",
+                offer_ip=msg.yiaddr,
+            )
             return
         upstream = self.upstreams[txn["upstream_id"]]
         received = _now_ms()
@@ -1057,6 +1176,10 @@ class Engine:
         self.txns.clear()
         self.pending.clear()
         self.by_key.clear()
+        # NOTE: _attempt_no is deliberately not reset, so attempt tokens can
+        # never be reused across reset boundaries.
+        self.attempt_index.clear()
+        self.attempt_counts.clear()
         self.events.clear()
         self._seq = 0
         self._batch_no = 0
@@ -1090,6 +1213,8 @@ class Engine:
                 "client_id": txn["client_id"],
                 "client_id_hex": txn["client_id_hex"],
                 "mac": txn["mac"],
+                "attempt_no": txn["attempt_no"],
+                "attempt_token_hex": txn["attempt_token_hex"],
                 "state": txn["state"],
                 "sent_to": {
                     "upstream_id": txn["upstream_id"],

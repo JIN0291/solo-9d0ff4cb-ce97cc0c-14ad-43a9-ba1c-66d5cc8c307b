@@ -70,7 +70,7 @@
   <section class="panel topo">
     <h2>拓扑</h2>
     <div id="topology" class="topology"></div>
-    <p class="hint">同号请求会分别从两网终端进入各自中转，应答只回到原网。切换上游只影响之后发出的 DISCOVER。</p>
+    <p class="hint">同号请求会分别从两网终端进入各自中转，应答只回到原网。切换上游只影响之后发出的 DISCOVER。超时后可用同一事务号立即重发：每次尝试带独立令牌，重试只认本次 OFFER，旧尝试的迟到应答仍记在超时的首笔上。</p>
   </section>
 
   <section class="panel routes">

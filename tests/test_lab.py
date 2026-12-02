@@ -55,6 +55,37 @@ class CodecTests(unittest.TestCase):
         self.assertEqual(reply.option_ip(dhcp.OPT_SERVER_IDENTIFIER), "10.0.10.10")
         self.assertEqual(reply.client_identifier, b"cid")
 
+    def test_attempt_token_option_round_trip(self):
+        from dhcplab.dhcp import OPT_ATTEMPT_TOKEN
+
+        token = (4242).to_bytes(8, "big")
+        discover = dhcp.encode_discover(
+            xid=0x1234, chaddr=bytes.fromhex("020000000001"),
+            client_id=b"cid", attempt_token=token,
+        )
+        msg = dhcp.decode_packet(discover)
+        self.assertEqual(msg.attempt_token, token)
+        self.assertEqual(msg.options[OPT_ATTEMPT_TOKEN], token)
+
+        offer = dhcp.encode_offer(
+            xid=0x1234,
+            chaddr=bytes.fromhex("020000000001"),
+            client_id=b"cid",
+            grant=dhcp.LeaseGrant(
+                yiaddr="10.0.1.10",
+                subnet_mask="255.255.255.0",
+                routers=[],
+                dns=[],
+                lease_time=600,
+                renewal_time=300,
+                server_id="10.0.10.10",
+            ),
+            attempt_token=token,
+        )
+        reply = dhcp.decode_packet(offer)
+        self.assertEqual(reply.attempt_token, token)
+        self.assertEqual(reply.xid, 0x1234)
+
     def test_rejects_bad_packets(self):
         with self.assertRaises(dhcp.DHCPCodecError):
             dhcp.decode_packet(b"\x01" * 20)
@@ -155,7 +186,8 @@ class EngineTests(unittest.TestCase):
         self.wait_settled()
         txn_id = result["txns"][0]
         txn = self.engine.txns[txn_id]
-        # Replay the very same OFFER packet the relay already forwarded.
+        # Replay the very same OFFER packet the relay already forwarded,
+        # keeping the per-attempt token so it is attributed to this txn.
         net = self.engine.networks["LAN1"]
         offer = dhcp.encode_offer(
             xid=txn["xid"],
@@ -171,6 +203,7 @@ class EngineTests(unittest.TestCase):
                 server_id="10.0.10.10",
             ),
             giaddr="10.0.1.1",
+            attempt_token=txn["attempt_token"],
         )
         # Feed it to the relay as if the server sent it again.
         from dhcplab import dhcp as d
@@ -183,6 +216,147 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(txn_out["late_discards"], 1)
         net_out = next(n for n in snap["networks"] if n["id"] == "LAN1")
         self.assertEqual(net_out["stats"]["late_dropped"], 1)
+
+    def test_retry_credits_only_its_own_offer_when_old_offer_arrives_first(self):
+        # First attempt: timeout shorter than the upstream delay.
+        self.engine.set_delay({"upstream": "A", "delay_ms": 1200})
+        first = self.engine.submit_request(
+            {"xid": "777", "client_id": "retry-cid", "networks": ["LAN1"], "timeout_ms": 400}
+        )
+        t1_id = first["txns"][0]
+        time.sleep(0.55)  # T1 times out; its OFFER is still pending at the server
+        snap = self.engine.snapshot()
+        t1 = next(t for t in snap["transactions"] if t["id"] == t1_id)
+        self.assertEqual(t1["state"], "timeout")
+
+        # Retry immediately, same xid + client id, same upstream. Make the
+        # second answer quick so T2's own OFFER still beats T1's late one.
+        self.engine.set_delay({"upstream": "A", "delay_ms": 100})
+        second = self.engine.submit_request(
+            {"xid": "777", "client_id": "retry-cid", "networks": ["LAN1"], "timeout_ms": 3000}
+        )
+        t2_id = second["txns"][0]
+        self.assertNotEqual(t1_id, t2_id)
+        self.wait_settled()
+
+        # T2 settles fast; T1's stale OFFER (1200 ms server delay) is still in
+        # flight. Wait for it so its discard can be verified.
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            snap = self.engine.snapshot()
+            t1 = next(t for t in snap["transactions"] if t["id"] == t1_id)
+            if t1["late_discards"] >= 1:
+                break
+            time.sleep(0.05)
+        snap = self.engine.snapshot()
+        t1 = next(t for t in snap["transactions"] if t["id"] == t1_id)
+        t2 = next(t for t in snap["transactions"] if t["id"] == t2_id)
+        # The retry is credited with its own OFFER; the attempt numbers differ.
+        self.assertEqual(t2["state"], "offered")
+        self.assertEqual(t2["attempt_no"], 2)
+        self.assertIsNotNone(t2["offer"])
+        self.assertNotEqual(t1["attempt_token_hex"], t2["attempt_token_hex"])
+        # The first attempt stays timed out and owns the stale OFFER discard,
+        # even though that stale OFFER arrived while the retry was in flight.
+        self.assertEqual(t1["state"], "timeout")
+        self.assertIsNone(t1["offer"])
+        self.assertGreaterEqual(t1["late_discards"], 1)
+        self.assertEqual(t2["late_discards"], 0)
+        net = next(n for n in snap["networks"] if n["id"] == "LAN1")
+        self.assertEqual(net["stats"]["timed_out"], 1)
+        self.assertEqual(net["stats"]["offered"], 1)
+        self.assertGreaterEqual(net["stats"]["late_dropped"], 1)
+        drop_events = [
+            e for e in snap["events"]
+            if e["kind"] == "late_drop" and e["txn"] == t1_id
+        ]
+        self.assertTrue(drop_events, "stale OFFER discard must be logged on the timed-out first attempt")
+
+    def test_stale_offer_dropped_on_first_attempt_even_when_it_arrives_last(self):
+        # Opposite ordering: the retry's own OFFER arrives first; the first
+        # attempt's late OFFER only shows up afterwards and must still be
+        # charged to the (still-timeout) first attempt.
+        self.engine.set_delay({"upstream": "A", "delay_ms": 1500})
+        first = self.engine.submit_request(
+            {"xid": "888", "client_id": "retry-cid-2", "networks": ["LAN1"], "timeout_ms": 400}
+        )
+        t1_id = first["txns"][0]
+        time.sleep(0.55)
+        # Retry with an even faster upstream answer.
+        self.engine.set_delay({"upstream": "A", "delay_ms": 100})
+        second = self.engine.submit_request(
+            {"xid": "888", "client_id": "retry-cid-2", "networks": ["LAN1"], "timeout_ms": 3000}
+        )
+        t2_id = second["txns"][0]
+        time.sleep(0.6)  # T2 offered; T1's OFFER still scheduled (~1500ms total)
+        snap = self.engine.snapshot()
+        t2 = next(t for t in snap["transactions"] if t["id"] == t2_id)
+        self.assertEqual(t2["state"], "offered")
+        self.assertEqual(t2["late_discards"], 0)
+        # Now let the first attempt's stale OFFER arrive.
+        time.sleep(1.3)
+        snap = self.engine.snapshot()
+        t1 = next(t for t in snap["transactions"] if t["id"] == t1_id)
+        t2 = next(t for t in snap["transactions"] if t["id"] == t2_id)
+        self.assertEqual(t1["state"], "timeout")
+        self.assertIsNone(t1["offer"])
+        self.assertGreaterEqual(t1["late_discards"], 1)
+        # The completed retry must not be touched by the late packet.
+        self.assertEqual(t2["state"], "offered")
+        self.assertEqual(t2["late_discards"], 0)
+        self.assertEqual(
+            [e["txn"] for e in snap["events"] if e["kind"] == "late_drop"],
+            [t1_id] * len([e for e in snap["events"] if e["kind"] == "late_drop"]),
+        )
+
+    def test_offer_without_attempt_token_is_refused(self):
+        result = self.engine.submit_request(
+            {"xid": "999", "client_id": "no-token", "networks": ["LAN1"]}
+        )
+        self.wait_settled()
+        txn_id = result["txns"][0]
+        txn = self.engine.txns[txn_id]
+        net = self.engine.networks["LAN1"]
+        rogue = dhcp.encode_offer(
+            xid=txn["xid"],
+            chaddr=txn["chaddr"],
+            client_id=txn["cid_bytes"],
+            grant=dhcp.LeaseGrant(
+                yiaddr="10.0.1.77",
+                subnet_mask="255.255.255.0",
+                routers=[],
+                dns=[],
+                lease_time=600,
+                renewal_time=300,
+                server_id="10.0.10.10",
+            ),
+            giaddr="10.0.1.1",
+            # Deliberately no attempt token.
+        )
+        net.relay_transport._sock.sendto(rogue, ("127.0.0.1", net.relay_port))  # type: ignore[attr-defined]
+        time.sleep(0.4)
+        snap = self.engine.snapshot()
+        txn_out = next(t for t in snap["transactions"] if t["id"] == txn_id)
+        # The legitimately offered txn is unaffected; the rogue packet is dropped.
+        self.assertEqual(txn_out["state"], "offered")
+        kinds = [e["kind"] for e in snap["events"]]
+        self.assertIn("relay_drop", kinds)
+
+    def test_same_xid_same_cid_retry_tokens_stay_distinct(self):
+        self.engine.submit_request(
+            {"xid": "1010", "client_id": "same", "networks": ["LAN1"], "timeout_ms": 300}
+        )
+        time.sleep(0.45)
+        self.engine.submit_request(
+            {"xid": "1010", "client_id": "same", "networks": ["LAN1"], "timeout_ms": 3000}
+        )
+        self.wait_settled()
+        snap = self.engine.snapshot()
+        txns = [t for t in snap["transactions"] if t["xid"] == 1010]
+        self.assertEqual(len(txns), 2)
+        tokens = {t["attempt_token_hex"] for t in txns}
+        self.assertEqual(len(tokens), 2)
+        self.assertEqual(sorted(t["attempt_no"] for t in txns), [1, 2])
 
     def test_delay_affects_latency(self):
         self.engine.set_delay({"upstream": "A", "delay_ms": 800})

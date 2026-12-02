@@ -268,7 +268,9 @@ function renderTransactions(data) {
     }
     return `
       <tr class="state-${t.state}">
-        <td>${esc(t.id)}<br><span class="muted">${esc(t.batch)}</span></td>
+        <td>${esc(t.id)}<br><span class="muted">${esc(t.batch)}</span>${
+          t.attempt_no > 1 ? `<br><span class="pill late">重试第 ${t.attempt_no} 次</span>` : ""
+        }</td>
         <td>${esc(t.network_label)}</td>
         <td class="xid">${esc(t.xid_hex)}<br><span class="muted">${esc(t.client_id)}</span></td>
         <td>
